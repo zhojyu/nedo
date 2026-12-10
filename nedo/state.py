@@ -45,6 +45,8 @@ class ContactPairs:
     face_ids: torch.Tensor
     edge_a: torch.Tensor
     edge_b: torch.Tensor
+    bucket_ends: torch.Tensor | None = None
+    bucket_radius: float = 0.0
 
     def tensors(self):
         return (self.vertex_ids, self.face_ids, self.edge_a, self.edge_b)

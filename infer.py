@@ -102,8 +102,16 @@ def compute_metrics(state, model, solver, joint_body, body, terms, dt, elapsed):
         "energy": terms,
     }
     if solver.body_query is not None:
-        contact = solver.body_query.query(state.positions, body)
-        gap = ((state.positions[:, None] - contact.collision_points) * contact.collision_normals).sum(-1)
+        bq = solver.body_query
+        planes = getattr(bq, "_metric_planes", None)
+        if planes is None or len(planes.collision_points) != len(state.positions):
+            planes = bq.allocate_planes(len(state.positions), state.positions.device)
+            bq._metric_planes = planes
+        bq.query_into(
+            state.positions, body, body, planes,
+            max_dist=1.0e8, cull_radius=1.0e-3 if bq.all_closed else 0.0, prev_faces=None, refit=True,
+        )
+        gap = ((state.positions[:, None] - planes.collision_points) * planes.collision_normals).sum(-1)
         row["body_max_depth_mm"] = float((-gap).clamp_min(0).max() * 1000)
     if joint_body is not None:
         row.update(joint_body.metrics)
@@ -164,11 +172,14 @@ class RolloutRecorder:
         (out / "result.json").write_text(json.dumps(result, indent=2))
 
 
-def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
+def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *, collision_backend=None):
     path = config_path.resolve()
     checkpoint_path = checkpoint_path.resolve()
     device = resolve_device()
     plan, config, scene = load_plan_and_scene(path, device)
+
+    if collision_backend is not None:
+        config = replace(config, solver=replace(config.solver, collision_backend=collision_backend))
 
     weights = inference_weights(load_checkpoint(checkpoint_path))
     network = LearnedOptimizer(**weights["config"]["network"]).to(device).eval()
@@ -292,6 +303,7 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
         result = {
             "case": path.stem,
             "weights": str(checkpoint_path),
+            "collision_backend": config.solver.collision_backend,
             "steps": state.frame,
             "total_steps": steps,
             "status": "failed" if failure else "complete",
@@ -315,8 +327,9 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--weights", type=Path, required=True, help="Model weights checkpoint")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--collision-backend", choices=("grid", "counting"), help="Override solver.collision_backend")
     args = parser.parse_args()
-    run_rollout(args.config, args.weights, args.output)
+    run_rollout(args.config, args.weights, args.output, collision_backend=args.collision_backend)
 
 
 if __name__ == "__main__":

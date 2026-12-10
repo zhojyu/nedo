@@ -187,13 +187,18 @@ class IterationGraph:
         device = state.positions.device
         raw = state.collision_snapshot.contacts
         vt_reserve, ee_reserve = solver.config.graph_pair_reserve or (0, 0)
-        vt_cap = max(2 * triton.next_power_of_2(max(len(raw.vertex_ids), 1)), vt_reserve)
-        ee_cap = max(2 * triton.next_power_of_2(max(len(raw.edge_a), 1)), ee_reserve)
+        headroom = 8 if getattr(solver.detector, "surface_ids", None) is not None else 4
+        vt_cap = max(headroom * triton.next_power_of_2(max(len(raw.vertex_ids), 1)), 131072, vt_reserve)
+        ee_cap = max(headroom * triton.next_power_of_2(max(len(raw.edge_a), 1)), 262144, ee_reserve)
+        self.bucket_ends = torch.zeros(32, dtype=torch.int32, device=device)
+        self.bucket_ends_wp = wp.from_torch(self.bucket_ends)
         self.pairs = ContactPairs(
             torch.empty(vt_cap, dtype=torch.int32, device=device),
             torch.empty(vt_cap, dtype=torch.int32, device=device),
             torch.empty(ee_cap, dtype=torch.int32, device=device),
             torch.empty(ee_cap, dtype=torch.int32, device=device),
+            bucket_ends=self.bucket_ends,
+            bucket_radius=float(solver.config.query_radius),
         )
         self.snapshot = ContactSnapshot(state.collision_snapshot.reference.clone(), self.pairs)
         self.snapshot_source = None
@@ -337,6 +342,11 @@ class IterationGraph:
             dst[:len(src)].copy_(src)
         self.status[_VT_COUNT].fill_(len(contacts.vertex_ids))
         self.status[_EE_COUNT].fill_(len(contacts.edge_a))
+        if contacts.bucket_ends is not None and contacts.bucket_radius == self.pairs.bucket_radius:
+            self.bucket_ends.copy_(contacts.bucket_ends)
+        else:
+            self.bucket_ends[:16].fill_(len(contacts.vertex_ids))
+            self.bucket_ends[16:].fill_(len(contacts.edge_a))
         self.snapshot_source = snapshot
 
     def load_controls(self, control):
@@ -379,6 +389,10 @@ class IterationGraph:
             contact = state.body_contact
             targets.extend((self.body.collision_points, self.body.collision_displacement, self.body.collision_normals))
             sources.extend((contact.collision_points, contact.collision_displacement, contact.collision_normals))
+            if self.solver.body_query is not None:
+                self.solver.body_query.invalidate_cache(self.body_prev_faces)
+            else:
+                self.body_prev_faces.fill_(-1)
         torch._foreach_copy_(targets, sources)
         self.load_controls(control)
         self.status[ITER_INDEX].fill_(state.iteration)
@@ -470,6 +484,7 @@ class IterationGraph:
             pair_counts=self.pair_counts,
             body_stiffness=self.body_stiffness,
             cloth_stiffness=self.cloth_stiffness,
+            reference=self.snapshot.reference,
         )
         update, history = self.network(
             gradient=gradient[None],
@@ -540,6 +555,11 @@ class IterationGraph:
 
     def pack_snapshot(self):
         self.snapshot.reference.copy_(self.state.candidate)
+        if self.query.counting is not None:
+            self.query.counting.copy_pairs_into(
+                self.pairs, self.status_wp, self.surface_ids_wp, self.bucket_ends_wp,
+            )
+            return
         self._pack_slot(self.query.vt, self.pairs.vertex_ids, self.pairs.face_ids)
         if self.surface_ids_wp is not None:
             wp.launch(
@@ -548,9 +568,11 @@ class IterationGraph:
                 inputs=[from_torch(self.pairs.vertex_ids), self.surface_ids_wp, self.status_wp],
             )
         self._pack_slot(self.query.ee, self.pairs.edge_a, self.pairs.edge_b)
+        self.bucket_ends[:16].copy_(self.status[_VT_COUNT:_VT_COUNT + 1].expand(16))
+        self.bucket_ends[16:].copy_(self.status[_EE_COUNT:_EE_COUNT + 1].expand(16))
 
     def _sync_detector_buffers(self):
-        if self.query is not None and self.last_status[_UPDATED]:
+        if self.query is not None and self.last_status[_UPDATED] and self.query.counting is None:
             self.solver.detector.buffers["vt"] = (self.query.vt.targets, self.query.vt.counts)
             self.solver.detector.buffers["ee"] = (self.query.ee.targets, self.query.ee.counts)
 
@@ -606,6 +628,8 @@ class IterationGraph:
                 self.pairs.face_ids[:vt_count].clone(),
                 self.pairs.edge_a[:ee_count].clone(),
                 self.pairs.edge_b[:ee_count].clone(),
+                bucket_ends=self.bucket_ends.clone(),
+                bucket_radius=self.pairs.bucket_radius,
             )
             state.collision_snapshot = ContactSnapshot(self.snapshot.reference.clone(), pairs)
             self.snapshot_source = state.collision_snapshot

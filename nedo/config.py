@@ -68,8 +68,11 @@ class SolverConfig:
     ee_buffer_size: int | None = None
     grid_row_reserve: tuple[int, int] | None = None
     graph_pair_reserve: tuple[int, int] | None = None
+    collision_backend: str = "grid"
 
     def __post_init__(self):
+        if self.collision_backend not in ("grid", "counting"):
+            raise ValueError(f"Unknown collision backend: {self.collision_backend!r}")
         if self.initialization not in ("inertial", "adaptive", "gravity"):
             raise ValueError(f"Unknown initialization mode: {self.initialization!r}")
         if self.grid_row_reserve is not None:

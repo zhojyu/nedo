@@ -296,15 +296,31 @@ def cloth_energy(
             wp.atomic_add(gradients, _CLOTH_FRICTION, ids[corner], weights[corner] * slip_gradient)
 
 
+_ORD_POS_INF = wp.constant(0x7F800000)
+_ORD_NEG_INF = wp.constant(-0x7F800001)
+
+
 @wp.kernel(module="unique", module_options={"enable_backward": False})
 def vertex_gradient(
     x: wp.array[wp.vec3], inertial: wp.array[wp.vec3], current: wp.array[wp.vec3],
     mass: wp.array[float], dt: float, gravity: float,
     points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
     body_radius: float, body_stiffness: float, friction: float, epsilon: float,
-    gradient: wp.array[wp.vec3],
+    gradient: wp.array[wp.vec3], drift_stats: wp.array[wp.int32],
 ):
     i = wp.tid()
+    if i == 0 and drift_stats.shape[0] >= 11:
+        drift_stats[0] = 0
+        drift_stats[1] = 0
+        drift_stats[2] = _ORD_POS_INF
+        drift_stats[3] = _ORD_POS_INF
+        drift_stats[4] = _ORD_POS_INF
+        drift_stats[5] = _ORD_NEG_INF
+        drift_stats[6] = _ORD_NEG_INF
+        drift_stats[7] = _ORD_NEG_INF
+        drift_stats[8] = 0
+        drift_stats[9] = 0
+        drift_stats[10] = 0
     total = mass[i] * (x[i] - inertial[i]) / (dt * dt)
     total[1] += gravity * mass[i]
     if points.shape[0] > 0:
@@ -340,26 +356,197 @@ def elasticity_gradient(
         wp.atomic_add(gradient, h3, gl)
 
 
-@wp.kernel(module="unique", module_options={"enable_backward": False})
-def build_primitive_spheres(
-    x: wp.array[wp.vec3], faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
-    face_spheres: wp.array[wp.vec4], edge_spheres: wp.array[wp.vec4],
+@wp.func_native(r"""
+#if defined(__CUDA_ARCH__)
+    uint16_t lx, hx;
+    asm("cvt.rm.f16.f32 %0, %1;" : "=h"(lx) : "f"(lo[0]));
+    asm("cvt.rm.f16.f32 %0, %1;" : "=h"(hx) : "f"(-hi[0]));
+    return (int32_t)((uint32_t)lx | ((uint32_t)hx << 16u));
+#else
+    return 0;
+#endif
+""")
+def _pack_contact_hx(lo: wp.vec3, hi: wp.vec3) -> wp.int32: ...
+
+
+@wp.func_native(r"""
+#if defined(__CUDA_ARCH__)
+    uint16_t ly, hy, lz, hz;
+    asm("cvt.rm.f16.f32 %0, %1;" : "=h"(ly) : "f"(lo[1]));
+    asm("cvt.rm.f16.f32 %0, %1;" : "=h"(hy) : "f"(-hi[1]));
+    asm("cvt.rm.f16.f32 %0, %1;" : "=h"(lz) : "f"(lo[2]));
+    asm("cvt.rm.f16.f32 %0, %1;" : "=h"(hz) : "f"(-hi[2]));
+    uint32_t py = (uint32_t)ly | ((uint32_t)hy << 16u);
+    uint32_t pz = (uint32_t)lz | ((uint32_t)hz << 16u);
+    return wp::vec2i((int32_t)py, (int32_t)pz);
+#else
+    return wp::vec2i(0, 0);
+#endif
+""")
+def _pack_contact_hyz(lo: wp.vec3, hi: wp.vec3) -> wp.vec2i: ...
+
+
+@wp.func_native(r"""
+#if defined(__CUDA_ARCH__)
+    uint32_t a0 = (uint32_t)hx0;
+    uint32_t c0 = __byte_perm((uint32_t)hx1, 0u, 0x1032u) ^ 0x80008000u;
+    uint32_t r0;
+    asm("set.gt.f16x2.f16x2 %0, %1, %2;" : "=r"(r0) : "r"(a0), "r"(c0));
+    return (r0 != 0u) ? 1 : 0;
+#else
+    return 0;
+#endif
+""")
+def _hx_separated(hx0: wp.int32, hx1: wp.int32) -> wp.int32: ...
+
+
+@wp.func_native(r"""
+#if defined(__CUDA_ARCH__)
+    uint32_t a1 = (uint32_t)hyz0[0];
+    uint32_t c1 = __byte_perm((uint32_t)hyz1[0], 0u, 0x1032u) ^ 0x80008000u;
+    uint32_t a2 = (uint32_t)hyz0[1];
+    uint32_t c2 = __byte_perm((uint32_t)hyz1[1], 0u, 0x1032u) ^ 0x80008000u;
+    uint32_t r1, r2;
+    asm("set.gt.f16x2.f16x2 %0, %1, %2;" : "=r"(r1) : "r"(a1), "r"(c1));
+    asm("set.gt.f16x2.f16x2 %0, %1, %2;" : "=r"(r2) : "r"(a2), "r"(c2));
+    return ((r1 | r2) != 0u) ? 1 : 0;
+#else
+    return 0;
+#endif
+""")
+def _hyz_separated(hyz0: wp.vec2i, hyz1: wp.vec2i) -> wp.int32: ...
+
+
+@wp.func_native(r"""
+#if defined(__CUDA_ARCH__)
+    if (idx < vert_hx.shape[0]) {
+        wp::vec3 p = x.data[idx];
+        uint16_t lx, hx, ly, hy, lz, hz;
+        asm("cvt.rm.f16.f32 %0, %1;" : "=h"(lx) : "f"(p[0]));
+        asm("cvt.rm.f16.f32 %0, %1;" : "=h"(hx) : "f"(-p[0]));
+        asm("cvt.rm.f16.f32 %0, %1;" : "=h"(ly) : "f"(p[1]));
+        asm("cvt.rm.f16.f32 %0, %1;" : "=h"(hy) : "f"(-p[1]));
+        asm("cvt.rm.f16.f32 %0, %1;" : "=h"(lz) : "f"(p[2]));
+        asm("cvt.rm.f16.f32 %0, %1;" : "=h"(hz) : "f"(-p[2]));
+        vert_hx.data[idx] = (int32_t)((uint32_t)lx | ((uint32_t)hx << 16u));
+        vert_hyz.data[idx] = wp::vec2i(
+            (int32_t)((uint32_t)ly | ((uint32_t)hy << 16u)),
+            (int32_t)((uint32_t)lz | ((uint32_t)hz << 16u)));
+    }
+    if (reference.shape[0] == 0) return;
+    auto f_to_ord = [](float f) {
+        int bits = __float_as_int(f);
+        return (bits >= 0) ? bits : (bits ^ 0x7FFFFFFF);
+    };
+    float d2 = 0.0f, sc = 1.0f;
+    float lx = INFINITY, ly = INFINITY, lz = INFINITY;
+    float hx = -INFINITY, hy = -INFINITY, hz = -INFINITY;
+    if (idx < reference.shape[0]) {
+        wp::vec3 p = x.data[idx];
+        wp::vec3 ref = reference.data[idx];
+        float rx = p[0] - ref[0], ry = p[1] - ref[1], rz = p[2] - ref[2];
+        d2 = rx * rx + ry * ry + rz * rz;
+        lx = hx = rx; ly = hy = ry; lz = hz = rz;
+        sc = fmaxf(1.0f, fmaxf(fabsf(p[0]), fmaxf(fabsf(p[1]), fabsf(p[2]))));
+        if (!isfinite(d2)) { d2 = INFINITY; lx = ly = lz = -INFINITY; hx = hy = hz = INFINITY; }
+        if (!isfinite(sc)) sc = INFINITY;
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        d2 = fmaxf(d2, __shfl_xor_sync(0xFFFFFFFFu, d2, offset));
+        sc = fmaxf(sc, __shfl_xor_sync(0xFFFFFFFFu, sc, offset));
+        lx = fminf(lx, __shfl_xor_sync(0xFFFFFFFFu, lx, offset));
+        ly = fminf(ly, __shfl_xor_sync(0xFFFFFFFFu, ly, offset));
+        lz = fminf(lz, __shfl_xor_sync(0xFFFFFFFFu, lz, offset));
+        hx = fmaxf(hx, __shfl_xor_sync(0xFFFFFFFFu, hx, offset));
+        hy = fmaxf(hy, __shfl_xor_sync(0xFFFFFFFFu, hy, offset));
+        hz = fmaxf(hz, __shfl_xor_sync(0xFFFFFFFFu, hz, offset));
+    }
+    if ((threadIdx.x & 31) == 0) {
+        if (d2 > 0.0f) atomicMax(drift_stats.data + 0, __float_as_int(d2));
+        atomicMax(drift_stats.data + 1, __float_as_int(sc));
+        if (isfinite(lx)) {
+            atomicMin(drift_stats.data + 2, f_to_ord(lx));
+            atomicMin(drift_stats.data + 3, f_to_ord(ly));
+            atomicMin(drift_stats.data + 4, f_to_ord(lz));
+            atomicMax(drift_stats.data + 5, f_to_ord(hx));
+            atomicMax(drift_stats.data + 6, f_to_ord(hy));
+            atomicMax(drift_stats.data + 7, f_to_ord(hz));
+        }
+    }
+#endif
+""")
+def _update_drift_and_vert_boxes(idx: wp.int32, x: wp.array[wp.vec3], reference: wp.array[wp.vec3],
+                                 vert_hx: wp.array[wp.int32], vert_hyz: wp.array[wp.vec2i],
+                                 drift_stats: wp.array[wp.int32]): ...
+
+
+@wp.func_native(r"""
+#if defined(__CUDA_ARCH__)
+    if (bucket_ends.shape[0] < 32 || bucket_radius <= 0.0f) return total;
+    float d2 = __int_as_float(drift_stats.data[0]);
+    float sc = __int_as_float(drift_stats.data[1]);
+    if (!isfinite(d2) || !isfinite(sc)) return total;
+    auto ord_to_f = [](int o) { return __int_as_float((o >= 0) ? o : (o ^ 0x7FFFFFFF)); };
+    float wx = ord_to_f(drift_stats.data[5]) - ord_to_f(drift_stats.data[2]);
+    float wy = ord_to_f(drift_stats.data[6]) - ord_to_f(drift_stats.data[3]);
+    float wz = ord_to_f(drift_stats.data[7]) - ord_to_f(drift_stats.data[4]);
+    float w_rel = sqrtf(fmaxf(0.0f, wx * wx + wy * wy + wz * wz));
+    float d_bound = 2.0f * sqrtf(d2);
+    if (isfinite(w_rel) && w_rel < d_bound) d_bound = w_rel;
+    float eps = fmaxf(1.0e-6f, 4.0f * 1.1920929e-7f * sc);
+    float cutoff = (contact_radius + d_bound) * 1.001f + 48.0f * eps + 1.0e-5f * sc;
+    static const float fracs[16] = {
+        0.0f, 0.10f, 0.15f, 0.20f, 0.25f, 0.30f, 0.36f, 0.42f,
+        0.48f, 0.54f, 0.60f, 0.66f, 0.72f, 0.78f, 0.85f, 0.92f
+    };
+    int k = 0;
+    if (fracs[k + 8] * bucket_radius <= cutoff) k += 8;
+    if (fracs[k + 4] * bucket_radius <= cutoff) k += 4;
+    if (fracs[k + 2] * bucket_radius <= cutoff) k += 2;
+    if (fracs[k + 1] * bucket_radius <= cutoff) k += 1;
+    int lim = bucket_ends.data[(is_ee ? 16 : 0) + k];
+    return (lim < total) ? lim : total;
+#else
+    return total;
+#endif
+""")
+def _contact_bucket_limit(drift_stats: wp.array[wp.int32], bucket_ends: wp.array[wp.int32],
+                          bucket_radius: wp.float32, contact_radius: wp.float32,
+                          is_ee: wp.int32, total: wp.int32) -> wp.int32: ...
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def build_primitive_boxes(
+    x: wp.array[wp.vec3], reference: wp.array[wp.vec3],
+    faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
+    vert_hx: wp.array[wp.int32], vert_hyz: wp.array[wp.vec2i],
+    face_hx: wp.array[wp.int32], face_hyz: wp.array[wp.vec2i],
+    edge_hx: wp.array[wp.int32], edge_hyz: wp.array[wp.vec2i],
+    radius: float, drift_stats: wp.array[wp.int32],
 ):
     idx = wp.tid()
-    if idx < face_spheres.shape[0]:
+    _update_drift_and_vert_boxes(idx, x, reference, vert_hx, vert_hyz, drift_stats)
+    if idx < face_hx.shape[0]:
         a, b, c = x[faces[idx, 0]], x[faces[idx, 1]], x[faces[idx, 2]]
         lo = wp.min(a, wp.min(b, c))
         hi = wp.max(a, wp.max(b, c))
-        center = 0.5 * (lo + hi)
-        r = wp.max(wp.length(a - center), wp.max(wp.length(b - center), wp.length(c - center)))
         mag = wp.max(1.0, wp.max(wp.max(wp.abs(lo)), wp.max(wp.abs(hi))))
-        face_spheres[idx] = wp.vec4(center[0], center[1], center[2], r + 1.0e-5 * mag)
-    if idx < edge_spheres.shape[0]:
+        pad = radius + 48.0 * separation_eps(mag + radius) + 1.0e-5 * mag
+        p = wp.vec3(pad, pad, pad)
+        blo, bhi = lo - p, hi + p
+        face_hx[idx] = _pack_contact_hx(blo, bhi)
+        face_hyz[idx] = _pack_contact_hyz(blo, bhi)
+    if idx < edge_hx.shape[0]:
         ea, eb = x[edges[idx, 0]], x[edges[idx, 1]]
-        ec = 0.5 * (ea + eb)
-        er = 0.5 * wp.length(eb - ea)
-        emag = wp.max(1.0, wp.max(wp.max(wp.abs(ea)), wp.max(wp.abs(eb))))
-        edge_spheres[idx] = wp.vec4(ec[0], ec[1], ec[2], er + 1.0e-5 * emag)
+        lo = wp.min(ea, eb)
+        hi = wp.max(ea, eb)
+        mag = wp.max(1.0, wp.max(wp.max(wp.abs(lo)), wp.max(wp.abs(hi))))
+        pad = 0.5 * radius + 24.0 * separation_eps(mag + radius) + 1.0e-5 * mag
+        p = wp.vec3(pad, pad, pad)
+        blo, bhi = lo - p, hi + p
+        edge_hx[idx] = _pack_contact_hx(blo, bhi)
+        edge_hyz[idx] = _pack_contact_hyz(blo, bhi)
 
 
 @wp.func
@@ -380,60 +567,61 @@ def _scatter_contact_gradient(
 @wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
 def cloth_vt_gradient(
     x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
-    face_spheres: wp.array[wp.vec4],
+    vert_hx: wp.array[wp.int32], vert_hyz: wp.array[wp.vec2i],
+    face_hx: wp.array[wp.int32], face_hyz: wp.array[wp.vec2i],
     vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
     radius: float, stiffness: float, friction: float, epsilon: float,
-    pair_counts: wp.array[int], stride: int, gradient: wp.array[wp.vec3],
+    pair_counts: wp.array[int], drift_stats: wp.array[wp.int32],
+    bucket_ends: wp.array[wp.int32], bucket_radius: float,
+    stride: int, gradient: wp.array[wp.vec3],
 ):
     vertex_count = vertices.shape[0]
     if pair_counts.shape[0] > 0:
         vertex_count = int(pair_counts[0])
+    vertex_count = _contact_bucket_limit(drift_stats, bucket_ends, bucket_radius, radius, 0, vertex_count)
     pair = wp.tid()
     while pair < vertex_count:
         v_id = int(vertices[pair])
         face = int(face_ids[pair])
-        point = x[v_id]
-        fs = face_spheres[face]
-        dx, dy, dz = point[0] - fs[0], point[1] - fs[1], point[2] - fs[2]
-        r_lim = fs[3] + radius
-        if dx * dx + dy * dy + dz * dz <= r_lim * r_lim:
-            ids = wp.vec4i(v_id, faces[face, 0], faces[face, 1], faces[face, 2])
-            hit, separation, bary = _vt_cull_and_closest(point, x[ids[1]], x[ids[2]], x[ids[3]], radius)
-            if hit:
-                weights = wp.vec4(1.0, -bary[0], -bary[1], -bary[2])
-                _scatter_contact_gradient(
-                    separation, ids, weights, x, current,
-                    radius, stiffness, friction, epsilon, gradient)
+        if _hx_separated(vert_hx[v_id], face_hx[face]) == 0:
+            if _hyz_separated(vert_hyz[v_id], face_hyz[face]) == 0:
+                ids = wp.vec4i(v_id, faces[face, 0], faces[face, 1], faces[face, 2])
+                hit, separation, bary = _vt_cull_and_closest(x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius)
+                if hit:
+                    weights = wp.vec4(1.0, -bary[0], -bary[1], -bary[2])
+                    _scatter_contact_gradient(
+                        separation, ids, weights, x, current,
+                        radius, stiffness, friction, epsilon, gradient)
         pair += stride
 
 
 @wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
 def cloth_ee_gradient(
     x: wp.array[wp.vec3], current: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
-    edge_spheres: wp.array[wp.vec4],
+    edge_hx: wp.array[wp.int32], edge_hyz: wp.array[wp.vec2i],
     first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
     radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float,
-    pair_counts: wp.array[int], stride: int, gradient: wp.array[wp.vec3],
+    pair_counts: wp.array[int], drift_stats: wp.array[wp.int32],
+    bucket_ends: wp.array[wp.int32], bucket_radius: float,
+    stride: int, gradient: wp.array[wp.vec3],
 ):
     edge_count = first_edges.shape[0]
     if pair_counts.shape[0] > 0:
         edge_count = int(pair_counts[1])
+    edge_count = _contact_bucket_limit(drift_stats, bucket_ends, bucket_radius, radius, 1, edge_count)
     row = wp.tid()
     while row < edge_count:
         first, second = int(first_edges[row]), int(second_edges[row])
-        s0 = edge_spheres[first]
-        s1 = edge_spheres[second]
-        dx, dy, dz = s0[0] - s1[0], s0[1] - s1[1], s0[2] - s1[2]
-        r_lim = s0[3] + s1[3] + radius
-        if dx * dx + dy * dy + dz * dz <= r_lim * r_lim:
-            ids = wp.vec4i(edges[first, 0], edges[first, 1], edges[second, 0], edges[second, 1])
-            hit, separation, st = _ee_cull_and_closest(
-                x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
-            if hit:
-                weights = wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1])
-                _scatter_contact_gradient(
-                    separation, ids, weights, x, current,
-                    radius, stiffness, friction, epsilon, gradient)
+        if _hx_separated(edge_hx[first], edge_hx[second]) == 0:
+            if _hyz_separated(edge_hyz[first], edge_hyz[second]) == 0:
+                ids = wp.vec4i(edges[first, 0], edges[first, 1], edges[second, 0], edges[second, 1])
+                hit, separation, st = _ee_cull_and_closest(
+                    x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
+                if hit:
+                    weights = wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1])
+                    _scatter_contact_gradient(
+                        separation, ids, weights, x, current,
+                        radius, stiffness, friction, epsilon, gradient)
         row += stride
 
 
