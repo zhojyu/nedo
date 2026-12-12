@@ -18,6 +18,7 @@ dependencies = [
     "trimesh>=5.1",
     "typer>=0.15",
     "pydantic>=2.10",
+    "tyro>=0.9",
 ]
 
 [project.optional-dependencies]
@@ -26,6 +27,7 @@ render = ["pyvista", "imageio-ffmpeg"]
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.120",
     "pytest>=8.0",
     "ruff>=0.11",
     "ty>=0.0.1a0",

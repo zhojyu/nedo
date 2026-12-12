@@ -1,7 +1,6 @@
 """Multi-physics generalist trainer with DDP coalesced AllReduce and gradient-conflict diagnostics."""
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import os
@@ -17,7 +16,6 @@ import torch.distributed as dist
 from nedo import profile as _prof
 from nedo.checkpoint import CHECKPOINT_SCHEMA_VERSION, adapt_optimizer_state_dict, save_checkpoint
 from nedo.checkpoint import build_optimizer_from_config as build_from_config
-from nedo.config import NetworkConfig
 from nedo.manifest import (
     RunManifest,
     canonical_config_hash,
@@ -38,6 +36,17 @@ from .adapters import (
     RodFamilyAdapter,
     TetFamilyAdapter,
 )
+from .config import (
+    ALL_FAMILIES,
+    GeneralistConfig,
+    _parse_iter_budgets,
+    _parse_kv_float,
+    _parse_kv_int,
+    _parse_kv_str,
+    _parse_profile_steps,
+    dump_generalist_yaml,
+    parse_generalist_config,
+)
 from .optim import (
     ModelEMA,
 )
@@ -51,7 +60,16 @@ from .optim import (
     parameter_groups as _parameter_groups,
 )
 
-ALL_FAMILIES = ("cloth", "proc_cloth", "tet", "rod", "abd", "coupled")
+__all__ = [
+    "ALL_FAMILIES",
+    "GeneralistConfig",
+    "_parse_iter_budgets",
+    "_parse_kv_float",
+    "_parse_kv_int",
+    "_parse_kv_str",
+    "_parse_profile_steps",
+    "main",
+]
 
 
 @dataclass
@@ -64,15 +82,6 @@ class _FamilyRunningStats:
     dat_refreshes: list[float] = field(default_factory=list)
     body_pen_verts: list[float] = field(default_factory=list)
 
-
-def _parse_profile_steps(spec: str) -> tuple[int, int, int]:
-    try:
-        parts = tuple(int(item.strip()) for item in spec.split(","))
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("profile-steps must be three comma-separated integers: wait,warmup,active") from exc
-    if len(parts) != 3 or parts[0] < 0 or parts[1] < 0 or parts[2] <= 0:
-        raise argparse.ArgumentTypeError("profile-steps must be wait,warmup,active with wait>=0, warmup>=0, active>0")
-    return parts[0], parts[1], parts[2]
 
 @torch.no_grad()
 def _compute_conflict_record(
@@ -137,201 +146,15 @@ def _allreduce_grads(params: Sequence[torch.Tensor], world_size: int, *, local_o
         off += n
 
 
-def _parse_iter_budgets(spec: str) -> tuple[int, ...]:
-    try:
-        budgets = tuple(int(item.strip()) for item in spec.split(","))
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("iteration budgets must be comma-separated positive integers") from exc
-    if not budgets or any(budget <= 0 for budget in budgets):
-        raise argparse.ArgumentTypeError("iteration budgets must be comma-separated positive integers")
-    return budgets
-
-
-def _parse_kv_str(spec: str, defaults: dict[str, str]) -> dict[str, str]:
-    out = dict(defaults)
-    if not spec:
-        return out
-    for item in spec.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        k, v = item.split("=")
-        out[k.strip()] = v.strip()
-    return out
-
-
 # ---------------------------------------------------------------------------
 # Main training loop
 # ---------------------------------------------------------------------------
 
 
-def _parse_kv_int(spec: str, defaults: dict[str, int]) -> dict[str, int]:
-    out = dict(defaults)
-    if not spec:
-        return out
-    for item in spec.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        k, v = item.split("=")
-        out[k.strip()] = int(v.strip())
-    return out
-
-
-def _parse_kv_float(spec: str, defaults: dict[str, float]) -> dict[str, float]:
-    out = dict(defaults)
-    if not spec:
-        return out
-    for item in spec.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        k, v = item.split("=")
-        out[k.strip()] = float(v.strip())
-    return out
-
-
-def main():
-    p = argparse.ArgumentParser(description="Rung 3 & Rung 4 Unified Multi-Physics Foundation Trainer")
-    p.add_argument("--out", type=str, required=True)
-    p.add_argument("--families", type=str, default="cloth,tet,rod,abd")
-    p.add_argument("--batch-spec", type=str, default="cloth=4,tet=4,rod=2,abd=2")
-    p.add_argument("--pool-spec", type=str, default="cloth=16,tet=24,rod=16,abd=16")
-    p.add_argument("--weight-spec", type=str, default="cloth=1.0,tet=1.0,rod=1.0,abd=1.0")
-    p.add_argument(
-        "--family-grad-norm-spec",
-        type=str,
-        default="",
-        help="Optional per-family grad_norm_mode override (e.g. cloth=asinh,tet=l2,rod=l2,abd=l2). "
-        "When --dat-ipc is set and this is empty, cloth uses asinh while smooth families stay on --grad-norm-mode.",
-    )
-    p.add_argument(
-        "--max-verts-per-family",
-        type=int,
-        default=0,
-        help="Optional per-family total vertex budget per batch (0 = unlimited; e.g. 16384 for 24GB 4090s).",
-    )
-    p.add_argument("--proc-cloth-min-verts", type=int, default=150)
-    p.add_argument("--proc-cloth-max-verts", type=int, default=2000)
-    p.add_argument("--data-root", type=str, default="")
-    p.add_argument("--wide-cloth-material", action="store_true", default=True)
-    p.add_argument("--no-wide-cloth-material", dest="wide_cloth_material", action="store_false")
-    p.add_argument("--multi-dt-cloth", action="store_true", default=True)
-    p.add_argument("--dat-ipc", action="store_true", help="Enable Stage 4B DAT-in-the-loop + IPC cloth barrier")
-    p.add_argument("--cloth-contact-model", type=str, default="", choices=["", "cubic", "ipc_cloth", "ipc"])
-    p.add_argument("--cloth-dat", type=str, default="auto", choices=["auto", "true", "false"])
-    p.add_argument("--cloth-dat-ste", type=str, default="auto", choices=["auto", "tangent", "detach", "ste"])
-    p.add_argument("--cloth-dat-unproj-weight", type=float, default=-1.0)
-    p.add_argument("--cloth-contact-stiffness", type=float, default=-1.0)
-    p.add_argument("--clean-cloth-init", action="store_true", help="Relax & audit garment initial positions so iter-0 enters with zero body/self penetration")
-    p.add_argument("--tet-max-hetero-ratio", type=float, default=10000.0, help="Upper bound of TetCurriculumSampler stiffness_ratio_range")
-    p.add_argument("--tet-loss-mode", type=str, default="global", choices=["global", "precond_h025", "precond_h050"], help="Optional rest-Hessian diagonal preconditioning for heterogeneous Tet backward loss")
-    p.add_argument("--tet-bptt-unroll", action="store_true", help="Enable balanced local + terminal telescoping BPTT in TetFamilyAdapter")
-    p.add_argument("--sync-k-steps", dest="sync_k_steps", action="store_true", default=True,
-                   help="Broadcast rank-0 unroll k_steps across DDP ranks to reduce barrier wait")
-    p.add_argument("--no-sync-k-steps", dest="sync_k_steps", action="store_false")
-    p.add_argument("--contact-ramp-steps", type=int, default=10000)
-    p.add_argument(
-        "--coupled-loss-mode",
-        type=str,
-        default="global",
-        choices=["global", "subdomain", "precond_h025", "precond_h050"],
-        help="Coupled backward loss balancing; subdomain information is never exposed to the network.",
-    )
-    p.add_argument(
-        "--coupled-ref-cache",
-        type=str,
-        default="",
-        help="Optional directory of pre-computed OOD-isolated procedural CoupledCurriculumSampler float64 trajectories.",
-    )
-    p.add_argument(
-        "--coupled-disp-weight",
-        type=float,
-        default=0.0,
-        help="Blend weight in [0, 1] for per-subdomain kappa=1 displacement supervision ||x - x*|| in coupled training.",
-    )
-    p.add_argument(
-        "--reset-rot-head-scale",
-        action="store_true",
-        help="Reset coarse_rot_head.bias[6] to 0.0 (s_rigid=+2.0) after loading --init-weights.",
-    )
-    p.add_argument(
-        "--bptt-unroll",
-        action="store_true",
-        help="Keep telescoping candidate sum attached across unroll steps in CoupledFamilyAdapter (multi-step variational BPTT).",
-    )
-    p.add_argument("--coupled-stiff-max", type=float, default=1e5, help="Upper bound of coupled stiffness_span_range.")
-    p.add_argument("--coupled-k-max", type=float, default=1e6, help="Upper bound of coupled coupling_stiffness_range.")
-    p.add_argument("--coupled-mag-weight", action="store_true", help="Weight coupled episode losses by log(1 + ||g_k||/||g_0||) to penalize k=0 blowups and terminal gradient spikes.")
-
-    # Architecture knobs (Foundation V2 defaults)
-    p.add_argument("--width", type=int, default=128)
-    p.add_argument("--depth", type=int, default=1)
-    p.add_argument("--coarse-depth", type=int, default=4)
-    p.add_argument("--coarse-levels", type=int, default=2)
-    p.add_argument("--latent-dim", type=int, default=16)
-    p.add_argument("--hessian-features", type=str, default="diag3x3", choices=["none", "scalar", "diag3x3"])
-    p.add_argument("--step-anchor", type=str, default="none", choices=["none", "newton_scale", "newton_hybrid"])
-    p.add_argument("--coarsen-mode", type=str, default="stiffness_amg", choices=["fixed", "adaptive_ratio", "stiffness_amg", "stiffness_clique_amg", "stiffness_twin_amg"])
-    p.add_argument("--target-coarsen-ratio", type=float, default=10.0)
-    p.add_argument("--amg-ratio-threshold", type=float, default=10.0)
-    p.add_argument("--offset-min", type=float, default=-9.0)
-    p.add_argument("--offset-max", type=float, default=2.0)
-    p.add_argument("--coarse-skip", action="store_true")
-    p.add_argument("--no-coarse-skip", dest="coarse_skip", action="store_false")
-    p.set_defaults(coarse_skip=True)
-    p.add_argument("--interface-features", action="store_true", help="Enable 3 scale-invariant cross-interface stiffness-jump features")
-    p.add_argument("--spectral-film", action="store_true", help="Enable zero-scatter per-vertex Spectral FiLM epilogue modulation")
-    p.add_argument("--secant-momentum", action="store_true", help="Enable 6 world-frame secant curvature features + learned momentum/backtrack skip")
-    p.add_argument("--hessian-frame", action="store_true", help="Enable 6 unit-norm deviatoric 3x3 Hessian orientation features")
-    p.add_argument("--stiff-msg", action="store_true", help="Enable stiffness-weighted dual neighbor aggregation")
-    p.add_argument("--rodrigues-coarse", action="store_true", help="Enable live-pose exact SO(3) Rodrigues 6-DOF coarse rigid-body update + torque restriction")
-    p.add_argument("--monotone-guard", action="store_true", help="Enable posterior secant monotone backtrack + descent projection gate")
-    p.add_argument("--coarse-local-scale", action="store_true", help="Scale coarse_dir by per-vertex effective_log_scale instead of bare global log_scale")
-    p.add_argument("--conserve-momentum", action="store_true", help="Enable exact Newton's 3rd Law free-axis linear momentum conservation projection")
-    p.add_argument("--geom-features", action="store_true", help="Enable co-rotational lever-arm geometric features in fine & post-prolongation blocks")
-    p.add_argument("--jacobi-smoother", action="store_true", help="Enable strictly contractive learned per-vertex damped block-Jacobi residual smoother (w in (0, 0.85))")
-    p.add_argument("--zero-dir-bias", action="store_true", help="Zero vector-direction readout biases for reflection symmetry on unforced axes")
-    p.add_argument("--krylov-dim", type=int, default=0, help="O(m^2 N) Galerkin Neural Krylov subspace dimension (0=disabled, >=2 enabled)")
-    p.add_argument("--krylov-pre-residual", action="store_true", help="Pre-Krylov residual feedback: feed g_rem = g + H u_sub into MultigridOptimizer")
-    p.add_argument("--krylov-res-encoder", action="store_true", help="Clean zero-init, zero-bias g_rem residual + coarse-torque encoder")
-    p.add_argument("--equivariant-vec", action="store_true", help="Use exact O(3)-equivariant vector-scalar multigrid with coarse axial/Featherstone coupling")
-    p.add_argument("--equiv-rigid-scale", action="store_true", help="Learned O(3)-invariant coarse 6-DOF (s_rot, s_trans) log-scale boost in [-8, +8]")
-    p.add_argument("--equiv-scale-gap", action="store_true", help="Dimensionless O(3)/mass-invariant Newton-step vs log_scale gap features")
-
-    # Optimization & logging knobs
-    p.add_argument("--steps", type=int, default=40000)
-    p.add_argument("--unroll-steps", type=int, default=4)
-    p.add_argument(
-        "--iter-budgets",
-        type=_parse_iter_budgets,
-        default="10,15,25",
-        help="Comma-separated positive per-frame iteration budgets sampled for each episode.",
-    )
-    p.add_argument("--grad-norm-mode", type=str, default="l2", choices=["l2", "asinh"])
-    p.add_argument("--grad-asinh-scale", type=float, default=1.0)
-    p.add_argument("--eq-family-grad", action="store_true", help="Equalize L2 norm of per-family gradients before sum")
-    p.add_argument("--lr-max", type=float, default=1e-4)
-    p.add_argument("--lr-min", type=float, default=1e-6)
-    p.add_argument("--warmup", type=int, default=500)
-    p.add_argument("--grad-clip", type=float, default=1.0)
-    p.add_argument("--ema-decay", type=float, default=0.999, help="EMA decay (<= 0 disables EMA)")
-    p.add_argument(
-        "--horizon-step-offset",
-        type=int,
-        default=0,
-        help="Step offset added when querying adapter horizon/contact schedules.",
-    )
-    p.add_argument("--init-weights", type=str, default="")
-    p.add_argument("--log-every", type=int, default=200)
-    p.add_argument("--conflict-every", type=int, default=1000)
-    p.add_argument("--save-every", type=int, default=10000)
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--profile-trace", type=str, default=None, help="Optional output directory for PyTorch profiler trace and summary.")
-    p.add_argument("--profile-steps", type=_parse_profile_steps, default="2,2,4", help="Comma-separated wait,warmup,active steps for --profile-trace.")
-    args = p.parse_args()
-    iteration_budgets: tuple[int, ...] = args.iter_budgets
-    prof_wait, prof_warmup, prof_active = args.profile_steps
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_generalist_config(argv)
+    iteration_budgets: tuple[int, ...] = args.parsed_iter_budgets()
+    prof_wait, prof_warmup, prof_active = args.parsed_profile_steps()
 
     # DDP setup
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -349,70 +172,15 @@ def main():
     if rank == 0:
         out_dir.mkdir(parents=True, exist_ok=True)
 
-    families = [f.strip() for f in args.families.split(",") if f.strip()]
-    for f in families:
-        if f not in ALL_FAMILIES:
-            raise ValueError(f"Unknown family {f!r}, expected subset of {ALL_FAMILIES}")
-
-    batch_spec = _parse_kv_int(
-        args.batch_spec, {"cloth": 4, "proc_cloth": 4, "tet": 4, "rod": 2, "abd": 2, "coupled": 2},
-    )
-    pool_spec = _parse_kv_int(
-        args.pool_spec, {"cloth": 16, "proc_cloth": 16, "tet": 24, "rod": 16, "abd": 16, "coupled": 10},
-    )
-    weight_spec = _parse_kv_float(
-        args.weight_spec,
-        {"cloth": 1.0, "proc_cloth": 1.0, "tet": 1.0, "rod": 1.0, "abd": 1.0, "coupled": 1.0},
-    )
-    default_gn = {f: args.grad_norm_mode for f in ALL_FAMILIES}
-    if args.dat_ipc and not args.family_grad_norm_spec:
-        # Stage 4B rule: tight-contact cloth uses asinh, while smooth elasticity families remain on l2
-        # to prevent Rod/Tet regression during contact polish.
-        default_gn["cloth"] = "asinh"
-    grad_norm_spec = _parse_kv_str(args.family_grad_norm_spec, default_gn)
-    for f, mode in grad_norm_spec.items():
-        if mode not in ("l2", "asinh"):
-            raise ValueError(f"Unknown grad_norm_mode {mode!r} for family {f!r}")
+    families = args.parsed_families()
+    batch_spec = args.parsed_batch_spec()
+    pool_spec = args.parsed_pool_spec()
+    weight_spec = args.parsed_weight_spec()
+    grad_norm_spec = args.parsed_grad_norm_spec()
     w_sum = sum(weight_spec[f] for f in families)
     fam_weights = {f: weight_spec[f] / max(1e-8, w_sum) for f in families}
 
-    net_cfg = NetworkConfig(
-        width=args.width,
-        depth=args.depth,
-        multigrid=True,
-        coarse_depth=args.coarse_depth,
-        coarse_levels=args.coarse_levels,
-        post_smooth=True,
-        per_vertex_scale=True,
-        local_features=True,
-        latent_dim=args.latent_dim,
-        hessian_features=args.hessian_features,
-        step_anchor=args.step_anchor,
-        coarsen_mode=args.coarsen_mode,
-        target_coarsen_ratio=args.target_coarsen_ratio,
-        amg_ratio_threshold=args.amg_ratio_threshold,
-        offset_min=args.offset_min,
-        offset_max=args.offset_max,
-        coarse_skip=args.coarse_skip,
-        interface_features=args.interface_features,
-        spectral_film=args.spectral_film,
-        secant_momentum=args.secant_momentum,
-        hessian_frame=args.hessian_frame,
-        stiff_msg=args.stiff_msg,
-        rodrigues_coarse=args.rodrigues_coarse,
-        monotone_guard=args.monotone_guard,
-        coarse_local_scale=args.coarse_local_scale,
-        conserve_momentum=args.conserve_momentum,
-        geom_features=args.geom_features,
-        jacobi_smoother=args.jacobi_smoother,
-        zero_dir_bias=args.zero_dir_bias,
-        krylov_dim=args.krylov_dim,
-        krylov_pre_residual=args.krylov_pre_residual,
-        krylov_res_encoder=args.krylov_res_encoder,
-        equivariant_vec=args.equivariant_vec,
-        equiv_rigid_scale=args.equiv_rigid_scale,
-        equiv_scale_gap=args.equiv_scale_gap,
-    )
+    net_cfg = args.to_network_config()
     network = build_from_config(net_cfg, device, train=True)
 
     if args.init_weights:
@@ -554,9 +322,10 @@ def main():
 
     manifest_path = out_dir / "run_manifest.json"
     manifest: RunManifest | None = None
+    args_dict = args.to_args_dict()
     if rank == 0:
         cfg_meta = {
-            "args": vars(args),
+            "args": args_dict,
             "network_config": net_cfg.__dict__,
             "n_params": n_params,
             "world_size": world_size,
@@ -564,6 +333,7 @@ def main():
             "fam_weights": fam_weights,
         }
         (out_dir / "config.json").write_text(json.dumps(cfg_meta, indent=2) + "\n")
+        dump_generalist_yaml(args, out_dir / "config.yaml")
         parent_ckpt = str(args.init_weights) if args.init_weights else None
         parent_sha = sha256_file(parent_ckpt) if (parent_ckpt and Path(parent_ckpt).is_file()) else None
         git_sha, git_dirty = detect_git_state()
@@ -576,7 +346,7 @@ def main():
             git_dirty=git_dirty,
             config_hash=canonical_config_hash(cfg_meta),
             network_config=dict(net_cfg.__dict__),
-            train_args={k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
+            train_args={k: (str(v) if isinstance(v, Path) else v) for k, v in args_dict.items()},
             families=list(families),
             seed=int(args.seed),
             n_params=int(n_params),
@@ -585,6 +355,7 @@ def main():
             environment=capture_environment(world_size=world_size),
             artifacts={
                 "config": "config.json",
+                "config_yaml": "config.yaml",
                 "train_log": "train.jsonl",
                 "grad_conflict": "grad_conflict.jsonl",
             },
@@ -612,7 +383,7 @@ def main():
             "step": step_idx,
             "network": network.state_dict(),
             "config": {"network": net_cfg.__dict__},
-            "args": vars(args),
+            "args": args_dict,
         }
         if raw_lineage is not None:
             payload["lineage"] = raw_lineage
@@ -631,7 +402,7 @@ def main():
                 "network": ema_sd,
                 "raw_network": payload["network"],
                 "config": {"network": net_cfg.__dict__},
-                "args": vars(args),
+                "args": args_dict,
             }
             if ema_lineage is not None:
                 ema_payload["lineage"] = ema_lineage

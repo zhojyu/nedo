@@ -5,6 +5,7 @@ src/*.egg-info/
 .venv
 .pytest_cache/
 .ruff_cache/
+.hypothesis/
 
 outputs/
 .cache/
