@@ -68,6 +68,7 @@ class SolverConfig:
     ee_buffer_size: int | None = None
     grid_row_reserve: tuple[int, int] | None = None
     graph_pair_reserve: tuple[int, int] | None = None
+    train_query_graph: bool = False
 
     def __post_init__(self):
         if self.initialization not in ("inertial", "adaptive", "gravity"):

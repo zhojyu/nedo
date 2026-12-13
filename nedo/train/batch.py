@@ -195,8 +195,14 @@ def detect_batch(detectors, positions, radius):
         return []
     if len(set(detectors)) != len(detectors):
         return [detector.detect(x, radius, capture=False) for detector, x in zip(detectors, positions)]
-    queries = [detector.get_query(x.float(), radius, detector.config.edge_eps, capture=False)
-               for detector, x in zip(detectors, positions)]
+    queries = []
+    for detector, x in zip(detectors, positions):
+        config = detector.config
+        if config.train_query_graph and config.cuda_graph and x.is_cuda:
+            query = detector.get_query(x.float(), radius, config.edge_eps, capture=True, training=True)
+        else:
+            query = detector.get_query(x.float(), radius, config.edge_eps, capture=False)
+        queries.append(query)
     summaries = torch.stack([query.run(x) for query, x in zip(queries, positions)]).tolist()
     return [detector.collect_pairs(query, counts) for detector, query, counts in zip(detectors, queries, summaries)]
 
