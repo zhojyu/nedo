@@ -111,6 +111,40 @@ python infer.py --config examples/configs/beam-stiffness-ratio.yaml --weights ch
 python render.py outputs/beam-stiffness-ratio
 ```
 
+### Checking and untangling a deformed tet mesh
+
+For a valid, positively oriented rest mesh and distorted positions with the **same**
+connectivity, use the offline PyTorch utility below. No checkpoint is required.
+
+```python
+import torch
+from examples.scenes import _cuboid_tets
+from nedo import TetModelBuilder
+from nedo.untangle import tet_quality, untangle_tets
+
+rest, tets = _cuboid_tets(2, 2, 2, 1.0)
+model = TetModelBuilder(torch.tensor(rest), torch.tensor(tets)).build()
+x = model.rest.clone()
+x[13, 0] = 2.5  # displace the only interior vertex through a side
+repaired = untangle_tets(model, x)
+for positions in (x, repaired):
+    q = tet_quality(model, positions)
+    print("inverted:", (q.volume_ratio < 0).sum().item(),
+          "near-flat:", (q.volume_ratio.abs() <= 1e-6).sum().item(),
+          "worst signed mean ratio:", q.mean_ratio.min().item())
+```
+
+`volume_ratio` is the signed volume relative to rest (det F). The signed mean
+ratio measures shape independently of size: +1 for a regular cell, 0 for a
+collapsed cell and negative for an inversion. Both tensors follow the tet order.
+
+`untangle_tets` keeps surface vertices and any extra `pinned` vertices at their
+**input** positions. It returns an unchanged copy for already positive meshes;
+otherwise L-BFGS minimizes squared deficits below a soft volume ratio target
+(default 0.2). If any cell is still nonpositive it raises `RuntimeError`. The
+constraints can be infeasible or the optimizer can stall. This does not remesh,
+test for global overlap, or guarantee a minimum shape quality.
+
 ### Blender Export
 
 As an alternative to rendering a video with `render.py`, [`render_blender.py`](render_blender.py) exports a rollout as an animated Blender scene. Run it on any output of `infer.py`:
