@@ -222,7 +222,7 @@ def build_scene(arrays: dict, surfaces: list[dict], render: dict, dt: float, out
     bpy.ops.wm.save_as_mainfile(filepath=str(output), compress=True)
     for obj in rollout.objects:
         for cache in obj.modifiers:
-            cache.filepath = f"//{cache_dir.name}/{Path(cache.filepath).name}"
+            cache.filepath = f"//{cache_dir.name}/{bpy.path.basename(cache.filepath)}"
     bpy.ops.wm.save_mainfile(compress=True)
 
 
