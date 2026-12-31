@@ -73,6 +73,14 @@ class SolverConfig:
     scale_scope: str = "global"
 
     def __post_init__(self):
+        if self.iterations < 1:
+            raise ValueError(f"iterations must be positive: {self.iterations!r}")
+        if self.filter_rings < 1:
+            raise ValueError(f"filter_rings must be positive: {self.filter_rings!r}")
+        if not self.query_radius > 0:
+            raise ValueError(f"query_radius must be positive: {self.query_radius!r}")
+        if not self.dat_gamma > 0:
+            raise ValueError(f"dat_gamma must be positive: {self.dat_gamma!r}")
         if self.collision_backend not in ("grid", "counting", "fcd", "hybrid"):
             raise ValueError(f"Unknown collision backend: {self.collision_backend!r}")
         if self.initialization not in ("inertial", "adaptive", "gravity"):
